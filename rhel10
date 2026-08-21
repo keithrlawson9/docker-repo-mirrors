@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""
+Mirror the official Docker CE repository for RHEL 10 for offline transfer.
+
+Examples:
+    sudo python3 mirror_docker_rhel10.py
+    sudo python3 mirror_docker_rhel10.py --output /mnt/usb/docker-rhel10
+    sudo python3 mirror_docker_rhel10.py --arch aarch64
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+
+DOCKER_REPO_FILE = "https://download.docker.com/linux/rhel/docker-ce.repo"
+DOCKER_GPG_KEY = "https://download.docker.com/linux/rhel/gpg"
+BASEURL_TEMPLATE = "https://download.docker.com/linux/rhel/10/{arch}/stable"
+
+
+def run(cmd: list[str]) -> None:
+    print("+", " ".join(cmd))
+    subprocess.run(cmd, check=True)
+
+
+def download(url: str, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"Downloading {url}")
+
+    with urllib.request.urlopen(url) as response:
+        with destination.open("wb") as output:
+            shutil.copyfileobj(response, output)
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def find_reposync() -> list[str]:
+    candidates = []
+
+    if shutil.which("dnf"):
+        candidates.append(["dnf", "reposync"])
+
+    if shutil.which("dnf5"):
+        candidates.append(["dnf5", "reposync"])
+
+    for candidate in candidates:
+        try:
+            subprocess.run(
+                candidate + ["--help"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=True,
+            )
+            return candidate
+        except subprocess.CalledProcessError:
+            pass
+
+    raise RuntimeError(
+        "Could not find a working reposync command.\n"
+        "Install dnf-plugins-core first:\n"
+        "    sudo dnf install -y dnf-plugins-core"
+    )
+
+
+def write_online_repo_file(path: Path, arch: str) -> None:
+    baseurl = BASEURL_TEMPLATE.format(arch=arch)
+
+    path.write_text(
+        f"""[docker-rhel10-stable]
+name=Docker CE Stable - RHEL 10 - {arch}
+baseurl={baseurl}
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey={DOCKER_GPG_KEY}
+""",
+        encoding="utf-8",
+    )
+
+
+def write_offline_repo_file(path: Path, repo_subdir: str) -> None:
+    path.write_text(
+        f"""[docker-rhel10-offline]
+name=Docker CE Stable - RHEL 10 - Offline Mirror
+baseurl=file:///opt/repos/docker-rhel10/{repo_subdir}
+enabled=1
+gpgcheck=1
+repo_gpgcheck=0
+gpgkey=file:///opt/repos/docker-rhel10/gpg
+""",
+        encoding="utf-8",
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Mirror Docker CE's RHEL 10 stable RPM repository."
+    )
+
+    parser.add_argument(
+        "--output",
+        default="./docker-rhel10-offline",
+        help="Destination directory",
+    )
+
+    parser.add_argument(
+        "--arch",
+        choices=("x86_64", "aarch64", "s390x"),
+        default="x86_64",
+        help="Architecture to mirror",
+    )
+
+    parser.add_argument(
+        "--all-versions",
+        action="store_true",
+        help="Mirror all historical package versions instead of newest only",
+    )
+
+    args = parser.parse_args()
+
+    output = Path(args.output).resolve()
+    repository_root = output / "repository"
+    config_dir = output / "config"
+    repo_config = config_dir / "docker-rhel10-online.repo"
+
+    output.mkdir(parents=True, exist_ok=True)
+    repository_root.mkdir(parents=True, exist_ok=True)
+    config_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        reposync = find_reposync()
+    except RuntimeError as exc:
+        print(exc, file=sys.stderr)
+        return 2
+
+    print("Saving Docker repository configuration and GPG key...")
+
+    download(
+        DOCKER_REPO_FILE,
+        output / "docker-ce.repo",
+    )
+
+    download(
+        DOCKER_GPG_KEY,
+        output / "gpg",
+    )
+
+    write_online_repo_file(
+        repo_config,
+        args.arch,
+    )
+
+    print()
+    print("Mirroring Docker CE RHEL 10 stable repository...")
+
+    cmd = reposync + [
+        "--config",
+        str(repo_config),
+        "--repoid",
+        "docker-rhel10-stable",
+        "--download-path",
+        str(repository_root),
+        "--download-metadata",
+        "--arch",
+        args.arch,
+        "--arch",
+        "noarch",
+    ]
+
+    if not args.all_versions:
+        cmd.append("--newest-only")
+
+    run(cmd)
+
+    nested_repo = repository_root / "docker-rhel10-stable"
+
+    if nested_repo.exists():
+        final_repo = nested_repo
+        repo_subdir = "repository/docker-rhel10-stable"
+    else:
+        final_repo = repository_root
+        repo_subdir = "repository"
+
+    write_offline_repo_file(
+        output / "docker-rhel10-offline.repo",
+        repo_subdir,
+    )
+
+    manifest = output / "SHA256SUMS"
+
+    files = sorted(
+        p
+        for p in output.rglob("*")
+        if p.is_file() and p != manifest
+    )
+
+    with manifest.open("w", encoding="utf-8") as f:
+        for file_path in files:
+            relative = file_path.relative_to(output)
+            f.write(
+                f"{sha256_file(file_path)}  {relative}\n"
+            )
+
+    print()
+    print("Mirror complete.")
+    print(f"Bundle:     {output}")
+    print(f"Repository: {final_repo}")
+    print(f"Checksums:  {manifest}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
